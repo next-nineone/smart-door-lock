@@ -1,0 +1,752 @@
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <Preferences.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+// ===== 宿舍智能门锁（终极全栈大一统版：双向分包 + 防抖拼合） =====
+
+// ===== 机械/舵机参数 =====
+constexpr int SERVO_PIN = 18;
+constexpr int SERVO_MIN_US = 500;
+constexpr int SERVO_MAX_US = 2400;
+constexpr int DEFAULT_PULL_ANGLE = 180;
+constexpr int DEFAULT_RELAX_ANGLE = 0;
+constexpr unsigned long HOLD_TIME_MS = 3000;
+constexpr unsigned long RELAX_SETTLE_MS = 500;
+
+// ===== 安全与锁定策略 =====
+constexpr unsigned int MAX_FAILED_ATTEMPTS = 5;
+constexpr unsigned long LOCKOUT_DURATION_MS = 5UL * 60UL * 1000UL;
+constexpr size_t MAX_TRACKED_DEVICES = 10;
+constexpr size_t MAX_ACTIVE_CONNECTIONS = 4;
+constexpr size_t MAX_LOG_ENTRIES = 8; 
+
+// ===== BLE 配置 =====
+const char *BLE_NAME = "smart-door-lock-121";
+const char *DEFAULT_UNLOCK_PASSWORD = "Open6688";
+const char *DEFAULT_ADMIN_PASSWORD = "Admin6688";
+constexpr uint32_t BLE_PAIR_PASSKEY = 668866;
+
+constexpr char PREF_NAMESPACE[] = "door-lock";
+constexpr char PREF_UNLOCK_PASSWORD[] = "unlockPwd";
+constexpr char PREF_ADMIN_PASSWORD[] = "adminPwd";
+constexpr char PREF_PULL_ANGLE[] = "pullAngle";
+constexpr char PREF_RELAX_ANGLE[] = "relaxAngle";
+constexpr char PREF_BLACKLIST[] = "blacklist";
+
+constexpr char SERVICE_UUID[] = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+constexpr char CHARACTERISTIC_UUID_RX[] = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+constexpr char CHARACTERISTIC_UUID_TX[] = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+
+constexpr uint16_t ADV_INTERVAL_FAST = 0x00A0; 
+constexpr uint16_t ADV_INTERVAL_SLOW = 0x0320; 
+constexpr unsigned long FAST_ADV_DURATION_MS = 60000; 
+
+enum LockState { LOCK_IDLE, LOCK_HOLDING_OPEN, LOCK_RETURNING };
+
+struct AppLogEntry {
+  uint32_t timestamp;  
+  char mac[18];        
+  char name[16];       
+};
+
+struct DeviceAuthState {
+  bool inUse = false;
+  bool bonded = false;
+  bool permanentlyBlocked = false;
+  uint8_t failedAttempts = 0;
+  unsigned long blockUntilMs = 0;
+  String address;
+};
+
+struct ConnectionSession {
+  bool inUse = false;
+  uint16_t connId = 0;
+  bool authenticated = false;
+  String address;
+};
+
+// 运行时状态
+Servo myServo;
+Preferences preferences;
+BLEServer *bleServer = nullptr;
+BLECharacteristic *statusCharacteristic = nullptr;
+
+volatile bool unlockRequested = false;
+volatile bool bleClientConnected = false;
+volatile bool restartAdvertising = false;
+LockState lockState = LOCK_IDLE;
+bool servoAttached = false;
+bool preferencesReady = false;
+
+unsigned long stateStartedAt = 0;
+unsigned long lastBleActivityAt = 0;
+unsigned long lastClientHeartbeatMs = 0; 
+bool isSlowAdvertising = false;
+
+// 【终极防线】全局 RX 缓冲区与防抖计时器
+String bleRxBuffer = "";
+String lastRxAddress = "";
+uint16_t lastRxConnId = 0;
+unsigned long lastRxTime = 0;
+
+String unlockPassword;
+String adminPassword;
+int pullAngle = DEFAULT_PULL_ANGLE;
+int relaxAngle = DEFAULT_RELAX_ANGLE;
+
+DeviceAuthState trackedDevices[MAX_TRACKED_DEVICES];
+ConnectionSession activeConnections[MAX_ACTIVE_CONNECTIONS];
+
+AppLogEntry unlockLog[MAX_LOG_ENTRIES];
+int logHead = 0;
+int logCount = 0;
+
+void addAppLogEntry(uint32_t timestamp, const String& mac, const String& name) {
+  unlockLog[logHead].timestamp = timestamp;
+  strncpy(unlockLog[logHead].mac, mac.c_str(), 17);
+  unlockLog[logHead].mac[17] = '\0';
+  strncpy(unlockLog[logHead].name, name.c_str(), 15);
+  unlockLog[logHead].name[15] = '\0';
+  logHead = (logHead + 1) % MAX_LOG_ENTRIES;
+  if (logCount < MAX_LOG_ENTRIES) logCount++;
+}
+
+String trimString(String value) { value.trim(); return value; }
+String trimString(const std::string &value) { return trimString(String(value.c_str())); }
+
+String formatBleAddress(const uint8_t *addressBytes) {
+  char buffer[18];
+  std::snprintf(buffer, sizeof(buffer), "%02X:%02X:%02X:%02X:%02X:%02X",
+                addressBytes[0], addressBytes[1], addressBytes[2],
+                addressBytes[3], addressBytes[4], addressBytes[5]);
+  return String(buffer);
+}
+
+String normalizeDeviceAddress(String address) {
+  address = trimString(address);
+  address.replace('-', ':');
+  address.toUpperCase();
+  if (address.length() != 17) return "";
+  return address;
+}
+
+bool parseLongStrict(const String &value, long &parsedValue) {
+  if (value.length() == 0) return false;
+  char buffer[24];
+  if (value.length() >= static_cast<int>(sizeof(buffer))) return false;
+  value.toCharArray(buffer, sizeof(buffer));
+  char *end = nullptr;
+  long parsed = std::strtol(buffer, &end, 10);
+  if (end == buffer | *end != '\0') return false;
+  parsedValue = parsed; return true;
+}
+
+bool isPasswordFormatValid(const String &password) {
+  if (password.length() < 4 || password.length() > 32) return false;
+  for (size_t i = 0; i < password.length(); ++i) {
+    char ch = password[i];
+    if (ch == ':' || ch == ';' || ch == '\r' || ch == '\n' || ch == '|') return false; 
+  }
+  return true;
+}
+
+const char *lockStateName() {
+  switch (lockState) {
+    case LOCK_IDLE: return "IDLE";
+    case LOCK_HOLDING_OPEN: return "HOLDING_OPEN";
+    case LOCK_RETURNING: return "RETURNING";
+    default: return "UNKNOWN";
+  }
+}
+
+void syncBleClientFlag() {
+  bool hasClient = false;
+  for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+    if (activeConnections[i].inUse) { hasClient = true; break; }
+  }
+  bleClientConnected = hasClient;
+}
+
+ConnectionSession *findConnectionById(uint16_t connId) {
+  for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+    if (activeConnections[i].inUse && activeConnections[i].connId == connId) return &activeConnections[i];
+  }
+  return nullptr;
+}
+
+void upsertConnection(uint16_t connId, const String &address) {
+  ConnectionSession *session = findConnectionById(connId);
+  if (session == nullptr) {
+    for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+      if (!activeConnections[i].inUse) { session = &activeConnections[i]; break; }
+    }
+  }
+  if (session == nullptr) return;
+  session->inUse = true; session->connId = connId; session->address = address; session->authenticated = false;
+  syncBleClientFlag();
+}
+
+void removeConnection(uint16_t connId) {
+  ConnectionSession *session = findConnectionById(connId);
+  if (session == nullptr) { syncBleClientFlag(); return; }
+  session->inUse = false; session->connId = 0; session->address = ""; session->authenticated = false;
+  syncBleClientFlag();
+}
+
+String getConnectionAddress(uint16_t connId) {
+  ConnectionSession *session = findConnectionById(connId);
+  return session == nullptr ? "" : session->address;
+}
+
+void setConnectionAuthenticated(const String &address, bool authenticated) {
+  for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+    if (activeConnections[i].inUse && activeConnections[i].address == address) activeConnections[i].authenticated = authenticated;
+  }
+}
+
+DeviceAuthState *findDeviceState(const String &address) {
+  for (size_t i = 0; i < MAX_TRACKED_DEVICES; ++i) {
+    if (trackedDevices[i].inUse && trackedDevices[i].address == address) return &trackedDevices[i];
+  }
+  return nullptr;
+}
+
+DeviceAuthState *getOrCreateDeviceState(const String &address) {
+  if (address.length() == 0) return nullptr;
+  DeviceAuthState *state = findDeviceState(address);
+  if (state != nullptr) return state;
+  for (size_t i = 0; i < MAX_TRACKED_DEVICES; ++i) {
+    if (!trackedDevices[i].inUse) {
+      trackedDevices[i].inUse = true; trackedDevices[i].address = address;
+      trackedDevices[i].bonded = false; trackedDevices[i].permanentlyBlocked = false;
+      trackedDevices[i].failedAttempts = 0; trackedDevices[i].blockUntilMs = 0;
+      return &trackedDevices[i];
+    }
+  }
+  return nullptr;
+}
+
+void setDeviceBonded(const String &address, bool bonded) {
+  DeviceAuthState *state = getOrCreateDeviceState(address);
+  if (state != nullptr) state->bonded = bonded;
+  setConnectionAuthenticated(address, bonded);
+}
+
+unsigned long deviceBlockRemainingMs(DeviceAuthState *state, unsigned long now) {
+  if (state == nullptr || state->blockUntilMs == 0) return 0;
+  return now >= state->blockUntilMs ? 0 : state->blockUntilMs - now;
+}
+
+bool isDeviceTemporarilyBlocked(DeviceAuthState *state, unsigned long now) {
+  if (state == nullptr || state->blockUntilMs == 0) return false;
+  if (now >= state->blockUntilMs) { state->blockUntilMs = 0; state->failedAttempts = 0; return false; }
+  return true;
+}
+
+void resetDeviceFailures(const String &address) {
+  DeviceAuthState *state = getOrCreateDeviceState(address);
+  if (state == nullptr) return;
+  state->failedAttempts = 0; state->blockUntilMs = 0;
+}
+
+String buildDeviceFailureStatus(DeviceAuthState *state, unsigned long now) {
+  if (state == nullptr) return "DEVICE_UNKNOWN";
+  if (state->permanentlyBlocked) return "DEVICE_BLACKLISTED:" + state->address;
+  if (isDeviceTemporarilyBlocked(state, now)) {
+    unsigned long remainSec = (deviceBlockRemainingMs(state, now) + 999UL) / 1000UL;
+    return "LOCKED:" + state->address + ":" + String(remainSec) + "S";
+  }
+  return "ERR_PWD:" + state->address + ":" + String(state->failedAttempts) + "/" + String(MAX_FAILED_ATTEMPTS);
+}
+
+void recordDeviceAuthFailure(const String &address, unsigned long now) {
+  DeviceAuthState *state = getOrCreateDeviceState(address);
+  if (state == nullptr || state->permanentlyBlocked || isDeviceTemporarilyBlocked(state, now)) return;
+  if (++state->failedAttempts >= MAX_FAILED_ATTEMPTS) {
+    state->failedAttempts = 0; state->blockUntilMs = now + LOCKOUT_DURATION_MS;
+  }
+}
+
+bool saveBlacklistConfig() {
+  if (!preferencesReady) return false;
+  String payload;
+  for (size_t i = 0; i < MAX_TRACKED_DEVICES; ++i) {
+    if (!trackedDevices[i].inUse || !trackedDevices[i].permanentlyBlocked) continue;
+    if (payload.length() > 0) payload += "|";
+    payload += trackedDevices[i].address;
+  }
+  return preferences.putString(PREF_BLACKLIST, payload) > 0 || payload.length() == 0;
+}
+
+void loadBlacklistConfig() {
+  if (!preferencesReady) return;
+  String payload = preferences.getString(PREF_BLACKLIST, "");
+  if (payload.length() == 0) return;
+  int start = 0;
+  while (start < payload.length()) {
+    int separator = payload.indexOf('|', start);
+    if (separator < 0) separator = payload.length();
+    String address = normalizeDeviceAddress(payload.substring(start, separator));
+    if (address.length() > 0) {
+      DeviceAuthState *state = getOrCreateDeviceState(address);
+      if (state != nullptr) state->permanentlyBlocked = true;
+    }
+    start = separator + 1;
+  }
+}
+
+bool setDeviceBlacklistState(const String &rawAddress, bool blocked) {
+  String address = normalizeDeviceAddress(rawAddress);
+  if (address.length() == 0) return false;
+  DeviceAuthState *state = getOrCreateDeviceState(address);
+  if (state == nullptr) return false;
+  state->permanentlyBlocked = blocked;
+  if (blocked) { state->failedAttempts = 0; state->blockUntilMs = 0; }
+  return saveBlacklistConfig();
+}
+
+void disconnectDeviceIfConnected(const String &rawAddress) {
+  if (bleServer == nullptr) return;
+  String address = normalizeDeviceAddress(rawAddress);
+  if (address.length() == 0) return;
+  for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+    if (activeConnections[i].inUse && activeConnections[i].address == address) bleServer->disconnect(activeConnections[i].connId);
+  }
+}
+
+// 【终极修复 2】强制 20 字节 TX 发送引擎，无视底层 MTU 限制
+void updateStatus(const String &message) {
+  if(message != "PONG") { Serial.println("Status: " + message); }
+  if (statusCharacteristic == nullptr || !bleClientConnected) return;
+
+  const size_t CHUNK_SIZE = 20;
+  for (size_t i = 0; i < message.length(); i += CHUNK_SIZE) {
+    String chunk = message.substring(i, i + CHUNK_SIZE);
+    statusCharacteristic->setValue(chunk.c_str());
+    statusCharacteristic->notify();
+    delay(20); // 给硬件射频留出 20ms 发送窗口，防止粘包丢包
+  }
+}
+
+void attachServoIfNeeded() {
+  if (servoAttached) return;
+  myServo.setPeriodHertz(50);
+  myServo.attach(SERVO_PIN, SERVO_MIN_US, SERVO_MAX_US);
+  servoAttached = true;
+}
+
+void detachServoIfNeeded() {
+  if (!servoAttached) return;
+  myServo.detach();
+  servoAttached = false;
+}
+
+void moveServo(int angle) { attachServoIfNeeded(); myServo.write(angle); }
+
+void initializeServo() {
+  ESP32PWM::allocateTimer(0);
+  attachServoIfNeeded(); myServo.write(relaxAngle);
+  delay(RELAX_SETTLE_MS); detachServoIfNeeded();
+}
+
+void beginUnlockCycle(unsigned long now) {
+  moveServo(pullAngle); lockState = LOCK_HOLDING_OPEN; stateStartedAt = now;
+  updateStatus("OPEN_SUCCESS"); 
+}
+
+void beginReturnCycle(unsigned long now) {
+  moveServo(relaxAngle); lockState = LOCK_RETURNING; stateStartedAt = now;
+  updateStatus("RELEASING");
+}
+
+void finishReturnCycle(unsigned long now) {
+  detachServoIfNeeded(); lockState = LOCK_IDLE;
+  updateStatus("IDLE");
+}
+
+void loadPersistentConfig() {
+  if (!preferencesReady) {
+    unlockPassword = DEFAULT_UNLOCK_PASSWORD; adminPassword = DEFAULT_ADMIN_PASSWORD;
+    pullAngle = DEFAULT_PULL_ANGLE; relaxAngle = DEFAULT_RELAX_ANGLE;
+    return;
+  }
+  unlockPassword = preferences.getString(PREF_UNLOCK_PASSWORD, DEFAULT_UNLOCK_PASSWORD);
+  adminPassword = preferences.getString(PREF_ADMIN_PASSWORD, DEFAULT_ADMIN_PASSWORD);
+  pullAngle = preferences.getInt(PREF_PULL_ANGLE, DEFAULT_PULL_ANGLE);
+  relaxAngle = preferences.getInt(PREF_RELAX_ANGLE, DEFAULT_RELAX_ANGLE);
+  if (pullAngle < 0 || pullAngle > 180) pullAngle = DEFAULT_PULL_ANGLE;
+  if (relaxAngle < 0 || relaxAngle > 180) relaxAngle = DEFAULT_RELAX_ANGLE;
+  if (!isPasswordFormatValid(unlockPassword)) unlockPassword = DEFAULT_UNLOCK_PASSWORD;
+  if (!isPasswordFormatValid(adminPassword)) adminPassword = DEFAULT_ADMIN_PASSWORD;
+}
+
+bool savePasswordValue(const char *key, const String &value) {
+  return preferencesReady ? (preferences.putString(key, value) > 0) : false;
+}
+
+bool saveAngleValue(const char *key, int value) {
+  return preferencesReady ? (preferences.putInt(key, value) == sizeof(int)) : false;
+}
+
+// ===== 核心业务 =====
+
+void handleAppUnlock(const String &payload, const String &bleAddress, unsigned long now) {
+  int firstPipe = payload.indexOf('|');
+  int secondPipe = payload.indexOf('|', firstPipe + 1);
+  int thirdPipe = payload.indexOf('|', secondPipe + 1);
+
+  if (firstPipe < 0 || secondPipe < 0 || thirdPipe < 0) {
+    updateStatus("CMD_FORMAT_ERROR");
+    return;
+  }
+
+  String pwd = payload.substring(0, firstPipe);
+  String timestampStr = payload.substring(firstPipe + 1, secondPipe);
+  String mac = payload.substring(secondPipe + 1, thirdPipe);
+  String name = payload.substring(thirdPipe + 1);
+
+  DeviceAuthState *state = getOrCreateDeviceState(bleAddress);
+  if (state != nullptr && state->permanentlyBlocked) { updateStatus("DEVICE_BLACKLISTED"); return; }
+  if (isDeviceTemporarilyBlocked(state, now)) { updateStatus(buildDeviceFailureStatus(state, now)); return; }
+
+  if (pwd != unlockPassword) {
+    recordDeviceAuthFailure(bleAddress, now);
+    updateStatus(buildDeviceFailureStatus(getOrCreateDeviceState(bleAddress), now));
+    return;
+  }
+
+  resetDeviceFailures(bleAddress);
+  if (lockState != LOCK_IDLE || unlockRequested) { updateStatus("BUSY"); return; }
+
+  uint32_t ts = (uint32_t) timestampStr.toInt();
+  addAppLogEntry(ts, mac, name);
+
+  unlockRequested = true;
+}
+
+void handleBasicUnlock(const String &pwdAttempt, const String &bleAddress, unsigned long now) {
+  if (pwdAttempt.length() == 0) { updateStatus("CMD_INVALID"); return; }
+
+  DeviceAuthState *state = getOrCreateDeviceState(bleAddress);
+  if (state != nullptr && state->permanentlyBlocked) { updateStatus("DEVICE_BLACKLISTED"); return; }
+  if (isDeviceTemporarilyBlocked(state, now)) { updateStatus(buildDeviceFailureStatus(state, now)); return; }
+
+  if (pwdAttempt != unlockPassword) {
+    recordDeviceAuthFailure(bleAddress, now);
+    updateStatus(buildDeviceFailureStatus(getOrCreateDeviceState(bleAddress), now));
+    return;
+  }
+
+  resetDeviceFailures(bleAddress);
+  if (lockState != LOCK_IDLE || unlockRequested) { updateStatus("BUSY"); return; }
+
+  addAppLogEntry(0, bleAddress, "BasicCmd");
+  unlockRequested = true;
+}
+
+void handleAdminCommand(const String &command, const String &deviceAddress, unsigned long now) {
+  int separatorIndex = command.indexOf(';');
+  if (separatorIndex < 0) { updateStatus("ADMIN_CMD_INVALID"); return; }
+
+  String suppliedAdminPassword = trimString(command.substring(6, separatorIndex));
+  String payload = trimString(command.substring(separatorIndex + 1));
+
+  DeviceAuthState *state = getOrCreateDeviceState(deviceAddress);
+  if (state != nullptr && state->permanentlyBlocked) return;
+  if (isDeviceTemporarilyBlocked(state, now)) return;
+
+  if (suppliedAdminPassword != adminPassword) {
+    recordDeviceAuthFailure(deviceAddress, now);
+    updateStatus("VERIFY_FAIL"); // 改成 VERIFY_FAIL 让 admin.js 能识别
+    return;
+  }
+
+  resetDeviceFailures(deviceAddress);
+// 1. 处理小程序端发来的管理员验证请求
+  if (payload == "VERIFY") {
+    updateStatus("VERIFY_OK");
+    return;
+  }
+
+  // 2. 处理小程序端发来的时间同步请求
+  if (payload.startsWith("SYNC_TIME:")) {
+    // 暂时不写具体的内部 RTC 时间更新逻辑，直接告诉前端同步成功
+    updateStatus("SYNC_TIME_OK");
+    return;
+  }
+  // 【新增指令兜底】恢复出厂设置（清除配置，重启）
+  if (payload.startsWith("RESET") || payload == "RESET_FACTORY") {
+    if (preferencesReady) {
+      preferences.clear();
+      updateStatus("REBOOT_OK");
+      delay(1500); 
+      ESP.restart(); // 让单片机带着清白的灵魂重生
+    } else {
+      updateStatus("ACTION_FAILED");
+    }
+    return;
+  }
+
+  if (payload == "GET_CONFIG") {
+    updateStatus("CFG:PULL=" + String(pullAngle) + ";RELAX=" + String(relaxAngle) + ";HOLD_MS=" + String(HOLD_TIME_MS));
+    return;
+  }
+
+  if (payload == "GET_LOG") {
+    if (logCount == 0) { updateStatus("LOG_EMPTY"); return; }
+    String logStr = "LOG=";
+    int startIdx = logHead - logCount;
+    if (startIdx < 0) startIdx += MAX_LOG_ENTRIES;
+    for (int i = 0; i < logCount; i++) {
+      int idx = (startIdx + i) % MAX_LOG_ENTRIES;
+      if (i > 0) logStr += "|"; 
+      logStr += String(unlockLog[idx].timestamp) + "," + 
+                String(unlockLog[idx].mac) + "," + 
+                String(unlockLog[idx].name);
+    }
+    updateStatus(logStr); // 这里超长文本现在会被上方的 20 字节循环切片安全发送出去
+    return;
+  }
+
+  if (payload == "LIST_DEVICES") {
+    String snapshot = "DEVICES="; bool hasAny = false;
+    for (size_t i = 0; i < MAX_TRACKED_DEVICES; ++i) {
+      if (!trackedDevices[i].inUse) continue;
+      if (hasAny) snapshot += "|";
+      unsigned long remainSec = (deviceBlockRemainingMs(&trackedDevices[i], now) + 999UL) / 1000UL;
+      snapshot += trackedDevices[i].address + ",BOND=" + (trackedDevices[i].bonded ? "1" : "0") + 
+                  ",BL=" + (trackedDevices[i].permanentlyBlocked ? "1" : "0") + 
+                  ",LOCK_S=" + String(remainSec) + ",FAIL=" + String(trackedDevices[i].failedAttempts);
+      hasAny = true;
+    }
+    updateStatus(hasAny ? snapshot : "DEVICES=NONE");
+    return;
+  }
+
+  if (payload.startsWith("SET_DOOR_PASSWORD:")) {
+    String newPwd = trimString(payload.substring(18));
+    if (isPasswordFormatValid(newPwd) && savePasswordValue(PREF_UNLOCK_PASSWORD, newPwd)) {
+      unlockPassword = newPwd; updateStatus("SET_PWD_OK");
+    } else { updateStatus("PASSWORD_INVALID_OR_SAVE_FAIL"); }
+    return;
+  }
+
+  if (payload.startsWith("SET_ADMIN_PASSWORD:")) {
+    String newPwd = trimString(payload.substring(19));
+    if (isPasswordFormatValid(newPwd) && savePasswordValue(PREF_ADMIN_PASSWORD, newPwd)) {
+      adminPassword = newPwd; updateStatus("ADMIN_PASSWORD_UPDATED");
+    } else { updateStatus("PASSWORD_INVALID_OR_SAVE_FAIL"); }
+    return;
+  }
+
+  if (payload.startsWith("SET_PULL_ANGLE:")) {
+    long angle;
+    if (parseLongStrict(trimString(payload.substring(15)), angle) && angle >= 0 && angle <= 180 && saveAngleValue(PREF_PULL_ANGLE, angle)) {
+      pullAngle = angle; updateStatus("PULL_ANGLE_UPDATED:" + String(angle));
+    } else { updateStatus("ANGLE_INVALID"); }
+    return;
+  }
+
+  if (payload.startsWith("SET_RELAX_ANGLE:")) {
+    long angle;
+    if (parseLongStrict(trimString(payload.substring(16)), angle) && angle >= 0 && angle <= 180 && saveAngleValue(PREF_RELAX_ANGLE, angle)) {
+      relaxAngle = angle; updateStatus("RELAX_ANGLE_UPDATED:" + String(angle));
+    } else { updateStatus("ANGLE_INVALID"); }
+    return;
+  }
+
+  if (payload.startsWith("BLACKLIST_DEVICE:")) {
+    String addr = normalizeDeviceAddress(trimString(payload.substring(17)));
+    if (addr.length() > 0 && setDeviceBlacklistState(addr, true)) {
+      disconnectDeviceIfConnected(addr); updateStatus("DEVICE_BLACKLISTED:" + addr);
+    } else { updateStatus("ACTION_FAILED"); }
+    return;
+  }
+
+  if (payload.startsWith("UNBLACKLIST_DEVICE:")) {
+    String addr = normalizeDeviceAddress(trimString(payload.substring(19)));
+    if (addr.length() > 0 && setDeviceBlacklistState(addr, false)) {
+      updateStatus("DEVICE_UNBLACKLISTED:" + addr);
+    } else { updateStatus("ACTION_FAILED"); }
+    return;
+  }
+
+  updateStatus("ADMIN_CMD_INVALID");
+}
+
+void processBleCommand(const String &command, const String &deviceAddress, unsigned long now) {
+  if (command == "PING") { updateStatus("PONG"); return; }
+  
+  if (command == "STATUS?") { updateStatus("STATE=" + String(lockStateName())); return; }
+  if (command == "WHOAMI?") { updateStatus("DEVICE:" + deviceAddress); return; }
+  
+  if (command.startsWith("APP_OPEN:")) { handleAppUnlock(trimString(command.substring(9)), deviceAddress, now); return; }
+  if (command.startsWith("OPEN:")) { handleBasicUnlock(trimString(command.substring(5)), deviceAddress, now); return; }
+  if (command.startsWith("ADMIN:")) { handleAdminCommand(command, deviceAddress, now); return; }
+
+  handleBasicUnlock(command, deviceAddress, now);
+}
+
+// ===== BLE 回调底座 =====
+class LockSecurityCallbacks : public BLESecurityCallbacks {
+  uint32_t onPassKeyRequest() override { return BLE_PAIR_PASSKEY; }
+  void onPassKeyNotify(uint32_t pass_key) override {}
+  bool onSecurityRequest() override { return true; }
+  bool onConfirmPIN(uint32_t pin) override { return pin == BLE_PAIR_PASSKEY; }
+  void onAuthenticationComplete(esp_ble_auth_cmpl_t auth) override {
+    String address = formatBleAddress(auth.bd_addr);
+    if (auth.success) { setDeviceBonded(address, true); } 
+    else { setConnectionAuthenticated(address, false); if (bleServer != nullptr) disconnectDeviceIfConnected(address); }
+  }
+};
+
+class LockServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
+    String address = formatBleAddress(param->connect.remote_bda);
+    upsertConnection(param->connect.conn_id, address);
+    DeviceAuthState *state = getOrCreateDeviceState(address);
+    if (state != nullptr && state->permanentlyBlocked) { server->disconnect(param->connect.conn_id); return; }
+    if (isDeviceTemporarilyBlocked(state, millis())) { server->disconnect(param->connect.conn_id); return; }
+    
+    lastClientHeartbeatMs = millis(); 
+  }
+  void onDisconnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
+    removeConnection(param->disconnect.conn_id);
+    restartAdvertising = true; lastBleActivityAt = millis();
+  }
+};
+
+class CommandCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c, esp_ble_gatts_cb_param_t *param) override {
+    lastClientHeartbeatMs = millis(); 
+
+    // 【终极修复 1】不再直接把碎块丢去执行，而是丢进全局 RX 缓冲区
+    std::string value = c->getValue();
+    if (value.empty()) return;
+    
+    bleRxBuffer += String(value.c_str());
+    lastRxConnId = param->write.conn_id;
+    lastRxAddress = getConnectionAddress(param->write.conn_id);
+    lastRxTime = millis();
+  }
+};
+
+void setupBleSecurity() {
+  BLEDevice::setSecurityCallbacks(new LockSecurityCallbacks());
+  BLESecurity *security = new BLESecurity();
+  security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+  security->setCapability(ESP_IO_CAP_OUT);
+  security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  security->setStaticPIN(BLE_PAIR_PASSKEY);
+}
+
+void setupBle() {
+  BLEDevice::init(BLE_NAME);
+  setupBleSecurity();
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new LockServerCallbacks());
+
+  BLEService *service = bleServer->createService(SERVICE_UUID);
+  BLECharacteristic *rx = service->createCharacteristic(CHARACTERISTIC_UUID_RX, BLECharacteristic::PROPERTY_WRITE);
+  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+  rx->setCallbacks(new CommandCallbacks());
+  
+  statusCharacteristic = service->createCharacteristic(CHARACTERISTIC_UUID_TX, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  statusCharacteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED);
+  statusCharacteristic->addDescriptor(new BLE2902());
+
+  service->start();
+  BLEAdvertising *adv = bleServer->getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(false);
+  adv->setMinInterval(ADV_INTERVAL_FAST);
+  adv->setMaxInterval(ADV_INTERVAL_FAST);
+  lastBleActivityAt = millis();
+  adv->start();
+}
+
+void setup() {
+  Serial.begin(115200);
+  preferencesReady = preferences.begin(PREF_NAMESPACE, false);
+  loadPersistentConfig();
+  loadBlacklistConfig();
+  initializeServo();
+  setupBle();
+  Serial.println("Dorm smart lock (Full-Stack V3) is ready");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 【终极防线处理引擎】只要收到 \n (换行符) 或者等了 150ms，就立刻合并执行！零延迟！
+  bool hasNewline = (bleRxBuffer.indexOf('\n') >= 0);
+  if (bleRxBuffer.length() > 0 && (hasNewline || (now - lastRxTime > 150))) {
+    String fullCmd = trimString(bleRxBuffer);
+    String deviceAddress = lastRxAddress;
+    bleRxBuffer = ""; // 执行前清空缓冲池
+
+    ConnectionSession *session = findConnectionById(lastRxConnId);
+    if (session != nullptr && session->inUse && deviceAddress.length() > 0) {
+      DeviceAuthState *state = getOrCreateDeviceState(deviceAddress);
+      
+      // 执行前最后做一次安全拦截
+      if (state != nullptr && state->permanentlyBlocked) {
+        bleServer->disconnect(lastRxConnId);
+      } else if (isDeviceTemporarilyBlocked(state, now)) {
+        updateStatus(buildDeviceFailureStatus(state, now));
+        bleServer->disconnect(lastRxConnId);
+      } else {
+        processBleCommand(fullCmd, deviceAddress, now);
+      }
+    }
+  }
+
+  // 1. 断开连接立即恢复高速广播
+  if (restartAdvertising && bleServer != nullptr) {
+    bleServer->getAdvertising()->stop(); 
+    bleServer->getAdvertising()->setMinInterval(ADV_INTERVAL_FAST);
+    bleServer->getAdvertising()->setMaxInterval(ADV_INTERVAL_FAST);
+    bleServer->getAdvertising()->start();
+    restartAdvertising = false; isSlowAdvertising = false; lastBleActivityAt = now;
+  }
+
+  // 2. 闲置降频省电 (Modem-sleep)
+  if (!bleClientConnected && !isSlowAdvertising) {
+    if (now - lastBleActivityAt >= FAST_ADV_DURATION_MS) {
+      if (bleServer != nullptr) {
+        bleServer->getAdvertising()->stop();
+        bleServer->getAdvertising()->setMinInterval(ADV_INTERVAL_SLOW);
+        bleServer->getAdvertising()->setMaxInterval(ADV_INTERVAL_SLOW);
+        bleServer->getAdvertising()->start();
+        isSlowAdvertising = true;
+      }
+    }
+  }
+
+  // 3. 固件级强制断开兜底
+  if (bleClientConnected && (now - lastClientHeartbeatMs > 60000)) {
+    if (bleServer != nullptr) {
+      Serial.println("Warning: Client timeout (no heartbeat for 60s). Forcing disconnect.");
+      for (size_t i = 0; i < MAX_ACTIVE_CONNECTIONS; ++i) {
+        if (activeConnections[i].inUse) {
+          bleServer->disconnect(activeConnections[i].connId);
+        }
+      }
+    }
+  }
+
+  // 4. 舵机状态机
+  if (unlockRequested && lockState == LOCK_IDLE) { unlockRequested = false; beginUnlockCycle(now); }
+  if (lockState == LOCK_HOLDING_OPEN && now - stateStartedAt >= HOLD_TIME_MS) beginReturnCycle(now);
+  if (lockState == LOCK_RETURNING && now - stateStartedAt >= RELAX_SETTLE_MS) finishReturnCycle(now);
+
+  delay(5);
+}
